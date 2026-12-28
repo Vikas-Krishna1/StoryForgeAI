@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from storyforge_api.generator import StoryGenerator
+from storyforge_api.prompt_builder import build_story_prompt
 from storyforge_api.store import StoryStore
 
 
@@ -38,7 +39,34 @@ class DocumentUpdate(DocumentCreate):
 
 class GenerateRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=40_000)
+    approved_prompt: bool = False
     max_new_tokens: int = Field(default=160, ge=1, le=512)
+    temperature: float = Field(default=0.8, gt=0, le=2)
+    top_k: int = Field(default=50, ge=1, le=32000)
+
+
+class PromptBuildRequest(BaseModel):
+    project_id: str = Field(min_length=1)
+    idea: str = Field(min_length=1, max_length=4000)
+    title: str = Field(default="", max_length=240)
+    genre: str = Field(default="", max_length=160)
+    tone: str = Field(default="", max_length=240)
+    setting: str = Field(default="", max_length=1000)
+    characters: str = Field(default="", max_length=1600)
+    conflict: str = Field(default="", max_length=1000)
+    style_notes: str = Field(default="", max_length=800)
+    constraints: str = Field(default="", max_length=800)
+
+
+class PromptDraftUpdate(BaseModel):
+    title: str = Field(min_length=1, max_length=240)
+    idea: str = Field(min_length=1, max_length=4000)
+    fields: dict[str, str] = Field(default_factory=dict)
+    assembled_prompt: str = Field(min_length=1, max_length=40_000)
+
+
+class PromptGenerateRequest(BaseModel):
+    max_new_tokens: int = Field(default=240, ge=1, le=512)
     temperature: float = Field(default=0.8, gt=0, le=2)
     top_k: int = Field(default=50, ge=1, le=32000)
 
@@ -126,6 +154,11 @@ def update_document(document_id: str, document: DocumentUpdate):
 
 @app.post("/api/generate")
 def generate(request: GenerateRequest):
+    if not request.approved_prompt:
+        raise HTTPException(
+            status_code=400,
+            detail="Review the prompt and approve it before generating a story.",
+        )
     try:
         text = app.state.generator.generate(
             request.prompt,
@@ -140,3 +173,87 @@ def generate(request: GenerateRequest):
         "model_iteration": app.state.generator.iteration,
         "max_context_tokens": 512,
     }
+
+
+@app.post("/api/prompts/build")
+def build_prompt(request: PromptBuildRequest):
+    fields = {
+        "genre": request.genre, "tone": request.tone, "setting": request.setting,
+        "characters": request.characters, "conflict": request.conflict,
+        "constraints": request.constraints,
+    }
+    prompt = build_story_prompt(
+        idea=request.idea,
+        genre=request.genre,
+        tone=request.tone,
+        setting=request.setting,
+        characters=request.characters,
+        conflict=request.conflict,
+        style_notes=request.style_notes,
+        constraints=request.constraints,
+    )
+    title = request.title.strip() or " ".join(request.idea.strip().split()[:8])[:72] or "Story prompt"
+    draft = app.state.store.create_prompt_draft(request.project_id, title, request.idea, fields, prompt)
+    if not draft:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return draft
+
+
+@app.get("/api/projects/{project_id}/prompts")
+def list_prompts(project_id: str):
+    prompts = app.state.store.list_prompt_drafts(project_id)
+    if prompts is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return prompts
+
+
+@app.get("/api/prompts/{prompt_id}")
+def get_prompt(prompt_id: str):
+    prompt = app.state.store.get_prompt_draft(prompt_id)
+    if not prompt:
+        raise HTTPException(status_code=404, detail="Prompt draft not found.")
+    return prompt
+
+
+@app.put("/api/prompts/{prompt_id}")
+def update_prompt(prompt_id: str, request: PromptDraftUpdate):
+    prompt = app.state.store.update_prompt_draft(
+        prompt_id, request.title, request.idea, request.fields, request.assembled_prompt
+    )
+    if not prompt:
+        raise HTTPException(status_code=404, detail="Prompt draft not found.")
+    return prompt
+
+
+@app.post("/api/prompts/{prompt_id}/approve")
+def approve_prompt(prompt_id: str):
+    prompt = app.state.store.get_prompt_draft(prompt_id)
+    if not prompt:
+        raise HTTPException(status_code=404, detail="Prompt draft not found.")
+    if not prompt["assembled_prompt"].strip():
+        raise HTTPException(status_code=400, detail="The prompt is empty.")
+    return app.state.store.approve_prompt_draft(prompt_id)
+
+
+@app.post("/api/prompts/{prompt_id}/generate")
+def generate_from_prompt(prompt_id: str, request: PromptGenerateRequest):
+    prompt = app.state.store.get_prompt_draft(prompt_id)
+    if not prompt:
+        raise HTTPException(status_code=404, detail="Prompt draft not found.")
+    if prompt["status"] != "approved":
+        raise HTTPException(status_code=400, detail="Approve the reviewed prompt before generating.")
+    try:
+        text = app.state.generator.generate(
+            prompt["assembled_prompt"], request.max_new_tokens, request.temperature, request.top_k
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    title = prompt["title"].strip() or "Generated story"
+    document = app.state.store.create_document(prompt["project_id"], title, text.strip(), "chapter")
+    if not document:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    generation = app.state.store.record_generation(
+        prompt_id, document["id"], app.state.generator.iteration,
+        request.max_new_tokens, request.temperature, request.top_k,
+    )
+    return {"document": document, "generation": generation, "prompt": app.state.store.get_prompt_draft(prompt_id)}

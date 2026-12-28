@@ -90,6 +90,7 @@ The goal of StoryForge is to become an intelligent creative companion capable of
 ## Application Layout
 
 * `backend/storyforge_api/` — local FastAPI service, SQLite project storage, and model generation endpoint
+* `frontend/` — Next.js writing studio for projects, prompt review, story generation, and chapters
 * `scripts/` — dataset preparation and encoding utilities
 * `training.py` — transformer training and checkpoint management
 * `chatbot.py` — command-line inference interface
@@ -100,9 +101,13 @@ Run the local API from the repository root with:
 uvicorn --app-dir backend storyforge_api.main:app --reload
 ```
 
-The API loads the configured StoryForge checkpoint at startup and stores local
-projects in `storyforge.db`. The interactive API reference is available at
-`http://127.0.0.1:8000/docs` while the service is running.
+The writing flow is idea → prompt draft → writer review and approval → story
+generation → edit and save as a chapter. The API loads the configured StoryForge
+checkpoint at startup and stores local projects and chapters in `storyforge.db`.
+In another terminal, run
+`cd frontend && npm install && npm run dev` to start the writing studio at
+`http://127.0.0.1:3000`. The interactive API reference is available at
+`http://127.0.0.1:8000/docs`.
 
 ## Current Development
 
