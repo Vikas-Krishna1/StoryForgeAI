@@ -21,6 +21,7 @@ class StoryGenerator:
         self.iteration = checkpoint.get("iteration", 0)
         del checkpoint
         self.tokenizer = Tokenizer.from_file(str(tokenizer_path))
+        self.eos_token_id = self.tokenizer.token_to_id("[EOS]")
 
     @torch.inference_mode()
     def generate(self, prompt, max_new_tokens, temperature, top_k):
@@ -37,6 +38,7 @@ class StoryGenerator:
             max_new_tokens=max_new_tokens,
             temperature=temperature,
             top_k=top_k,
+            eos_token_id=self.eos_token_id,
         )
         continuation = output[0, len(prompt_ids):].tolist()
         return self.tokenizer.decode(continuation)

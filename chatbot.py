@@ -171,7 +171,7 @@ class GPTLanguageModel(nn.Module):
             vocab_size
         )
 
-    def forward(self, index):
+    def forward(self, index, last_only=False):
         B, T = index.shape
 
         tok_emb = self.token_embedding_table(index)
@@ -187,6 +187,11 @@ class GPTLanguageModel(nn.Module):
         x = self.blocks(x)
         x = self.ln_f(x)
 
+        # During generation, only the final position is needed.
+        # Training retains full-sequence logits by default.
+        if last_only:
+            x = x[:, -1:, :]
+
         return self.lm_head(x)
 
     @torch.no_grad()
@@ -195,17 +200,22 @@ class GPTLanguageModel(nn.Module):
         index,
         max_new_tokens=300,
         temperature=0.8,
-        top_k=50
+        top_k=50,
+        eos_token_id=None,
     ):
         if temperature <= 0:
             raise ValueError("Temperature must be positive.")
 
+        if top_k is not None and top_k < 1:
+            raise ValueError("top_k must be positive or None.")
+
         for _ in range(max_new_tokens):
             index_cond = index[:, -BLOCK_SIZE:]
 
-            logits = self(index_cond)
+            # Only calculate vocabulary logits for the final position.
+            logits = self(index_cond, last_only=True)
 
-            logits = logits[:, -1, :] / temperature
+            logits = logits[:, 0, :] / temperature
 
             if top_k is not None:
                 k = min(top_k, logits.size(-1))
@@ -226,6 +236,12 @@ class GPTLanguageModel(nn.Module):
                 dim=1
             )
 
+            if (
+                eos_token_id is not None
+                and next_token.item() == eos_token_id
+            ):
+                break
+
         return index
 
 
@@ -239,9 +255,10 @@ def load_model(checkpoint_path, device):
             f"Checkpoint not found: {checkpoint_path}"
         )
 
+    # Load checkpoint tensors onto CPU first.
     checkpoint = torch.load(
         checkpoint_path,
-        map_location=device,
+        map_location="cpu",
         weights_only=True
     )
 
@@ -259,14 +276,20 @@ def load_model(checkpoint_path, device):
     if config["n_head"] != N_HEAD:
         raise ValueError("Attention head mismatch.")
 
-    model = GPTLanguageModel(
-        config["vocab_size"]
-    ).to(device)
+    # Construct model without allocating a second full set
+    # of initialized parameters in regular memory.
+    with torch.device("meta"):
+        model = GPTLanguageModel(
+            config["vocab_size"]
+        )
 
+    # Assign checkpoint tensors directly to model parameters.
     model.load_state_dict(
-        checkpoint["model_state_dict"]
+        checkpoint["model_state_dict"],
+        assign=True
     )
 
+    model = model.to(device)
     model.eval()
 
     return model, checkpoint
@@ -337,6 +360,9 @@ def main():
     print("Model loaded successfully.")
     print("\nEnter 'exit' to quit.\n")
 
+    # The model no longer needs the checkpoint dictionary.
+    del checkpoint
+
     while True:
         try:
             prompt = input("You: ").strip()
@@ -364,7 +390,8 @@ def main():
                 context,
                 max_new_tokens=args.max_new_tokens,
                 temperature=args.temperature,
-                top_k=args.top_k
+                top_k=args.top_k,
+                eos_token_id=tokenizer.token_to_id("[EOS]"),
             )
 
             generated_text = tokenizer.decode(
