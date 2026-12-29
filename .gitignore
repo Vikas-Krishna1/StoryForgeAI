@@ -19,6 +19,7 @@ cuda/
 train_split.txt
 val_spilt.txt
 *.txt
+!requirements-render.txt
 .ipynb_checkpoints/vocab-checkpoint.txt
 vocab.txt
 wizard_of_oz.txt
