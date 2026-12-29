@@ -1,5 +1,6 @@
 
 import argparse
+import gc
 from pathlib import Path
 
 import torch
@@ -41,7 +42,6 @@ def get_device():
 
 # --------------------------------------------------
 # Model architecture
-# Identical to training.py
 # --------------------------------------------------
 
 class Head(nn.Module):
@@ -52,15 +52,13 @@ class Head(nn.Module):
         self.query = nn.Linear(N_EMBED, head_size, bias=False)
         self.value = nn.Linear(N_EMBED, head_size, bias=False)
 
-        self.register_buffer(
-            "tril",
-            torch.tril(torch.ones(BLOCK_SIZE, BLOCK_SIZE))
-        )
-
+        # Causal masks are generated dynamically.
+        # This avoids storing a 512 x 512 float buffer
+        # for every attention head.
         self.dropout = nn.Dropout(DROPOUT)
 
     def forward(self, x):
-        B, T, C = x.shape
+        _, T, _ = x.shape
 
         k = self.key(x)
         q = self.query(x)
@@ -69,8 +67,16 @@ class Head(nn.Module):
             q @ k.transpose(-2, -1)
         ) * (k.shape[-1] ** -0.5)
 
+        # Temporary Boolean causal mask.
+        # True allows attention; False blocks future tokens.
+        causal_mask = torch.ones(
+            (T, T),
+            dtype=torch.bool,
+            device=x.device
+        ).tril_()
+
         weights = weights.masked_fill(
-            self.tril[:T, :T] == 0,
+            ~causal_mask,
             float("-inf")
         )
 
@@ -255,7 +261,7 @@ def load_model(checkpoint_path, device):
             f"Checkpoint not found: {checkpoint_path}"
         )
 
-    # Load checkpoint tensors onto CPU first.
+    # Load checkpoint tensors onto CPU.
     checkpoint = torch.load(
         checkpoint_path,
         map_location="cpu",
@@ -276,8 +282,28 @@ def load_model(checkpoint_path, device):
     if config["n_head"] != N_HEAD:
         raise ValueError("Attention head mismatch.")
 
-    # Construct model without allocating a second full set
-    # of initialized parameters in regular memory.
+    # Keep only lightweight metadata.
+    metadata = {
+        "iteration": checkpoint.get("iteration", 0),
+        "config": config.copy()
+    }
+
+    # Remove the original state dictionary from the checkpoint.
+    checkpoint_state_dict = checkpoint.pop("model_state_dict")
+
+    # Discard obsolete causal-mask tensors.
+    # The optimized architecture generates these dynamically.
+    state_dict = {
+        name: tensor
+        for name, tensor in checkpoint_state_dict.items()
+        if not name.endswith(".tril")
+    }
+
+    del checkpoint_state_dict
+    del checkpoint
+
+    # Construct the model on the meta device.
+    # This avoids allocating initialized parameters before loading.
     with torch.device("meta"):
         model = GPTLanguageModel(
             config["vocab_size"]
@@ -285,14 +311,23 @@ def load_model(checkpoint_path, device):
 
     # Assign checkpoint tensors directly to model parameters.
     model.load_state_dict(
-        checkpoint["model_state_dict"],
-        assign=True
+        state_dict,
+        assign=True,
+        strict=True
     )
 
+    # The model now owns references to the assigned tensors.
+    del state_dict
+
+    # Move to the selected device.
     model = model.to(device)
+
     model.eval()
 
-    return model, checkpoint
+    # Release unused Python objects and references.
+    gc.collect()
+
+    return model, metadata
 
 
 # --------------------------------------------------
@@ -360,7 +395,6 @@ def main():
     print("Model loaded successfully.")
     print("\nEnter 'exit' to quit.\n")
 
-    # The model no longer needs the checkpoint dictionary.
     del checkpoint
 
     while True:
