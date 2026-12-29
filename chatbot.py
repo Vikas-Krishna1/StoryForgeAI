@@ -1,6 +1,7 @@
 
 import argparse
 import gc
+import os
 from pathlib import Path
 
 import torch
@@ -20,7 +21,19 @@ N_LAYER = 8
 N_HEAD = 8
 DROPOUT = 0.2
 
+# Limit cached attention history to reduce Render RAM usage.
+# Set STORYFORGE_CACHE_TOKENS to change this value.
+CACHE_TOKENS = int(
+    os.environ.get("STORYFORGE_CACHE_TOKENS", "128")
+)
+
+if not 1 <= CACHE_TOKENS <= BLOCK_SIZE:
+    raise ValueError(
+        "STORYFORGE_CACHE_TOKENS must be between 1 and BLOCK_SIZE."
+    )
+
 TOKENIZER_PATH = Path("tokenizer.json")
+
 DEFAULT_CHECKPOINT = Path(
     "storytelling_data/mixed_checkpoints/cleaned_openweb_lr5e6/best_model.pt"
 )
@@ -41,52 +54,85 @@ def get_device():
 
 
 # --------------------------------------------------
-# Model architecture
+# Attention Head
 # --------------------------------------------------
 
 class Head(nn.Module):
     def __init__(self, head_size):
         super().__init__()
 
-        self.key = nn.Linear(N_EMBED, head_size, bias=False)
-        self.query = nn.Linear(N_EMBED, head_size, bias=False)
-        self.value = nn.Linear(N_EMBED, head_size, bias=False)
+        self.key = nn.Linear(
+            N_EMBED,
+            head_size,
+            bias=False
+        )
 
-        # Causal masks are generated dynamically.
-        # This avoids storing a 512 x 512 float buffer
-        # for every attention head.
+        self.query = nn.Linear(
+            N_EMBED,
+            head_size,
+            bias=False
+        )
+
+        self.value = nn.Linear(
+            N_EMBED,
+            head_size,
+            bias=False
+        )
+
         self.dropout = nn.Dropout(DROPOUT)
 
     def forward(self, x):
-        _, T, _ = x.shape
-
         k = self.key(x)
         q = self.query(x)
-
-        weights = (
-            q @ k.transpose(-2, -1)
-        ) * (k.shape[-1] ** -0.5)
-
-        # Temporary Boolean causal mask.
-        # True allows attention; False blocks future tokens.
-        causal_mask = torch.ones(
-            (T, T),
-            dtype=torch.bool,
-            device=x.device
-        ).tril_()
-
-        weights = weights.masked_fill(
-            ~causal_mask,
-            float("-inf")
-        )
-
-        weights = F.softmax(weights, dim=-1)
-        weights = self.dropout(weights)
-
         v = self.value(x)
 
-        return weights @ v
+        output = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            dropout_p=(
+                self.dropout.p if self.training else 0.0
+            ),
+            is_causal=True
+        )
 
+        return output
+
+    def forward_with_cache(self, x, cache=None):
+        k_new = self.key(x)
+        q = self.query(x)
+        v_new = self.value(x)
+
+        if cache is None:
+            k = k_new
+            v = v_new
+            is_causal = True
+        else:
+            k_old, v_old = cache
+
+            k = torch.cat((k_old, k_new), dim=1)
+            v = torch.cat((v_old, v_new), dim=1)
+
+            k = k[:, -CACHE_TOKENS:, :]
+            v = v[:, -CACHE_TOKENS:, :]
+
+            is_causal = False
+
+        output = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            dropout_p=(
+                self.dropout.p if self.training else 0.0
+            ),
+            is_causal=is_causal
+        )
+
+        return output, (k, v)
+
+# --------------------------------------------------
+# Multi-Head Attention
+# --------------------------------------------------
 
 class MultiHeadAttention(nn.Module):
     def __init__(self, num_heads, head_size):
@@ -110,23 +156,69 @@ class MultiHeadAttention(nn.Module):
             dim=-1
         )
 
-        return self.dropout(self.proj(out))
+        return self.dropout(
+            self.proj(out)
+        )
 
+    def forward_with_cache(self, x, cache=None):
+        if cache is None:
+            cache = [None] * len(self.heads)
+
+        outputs = []
+        updated_cache = []
+
+        for head, head_cache in zip(
+            self.heads,
+            cache
+        ):
+            output, new_cache = head.forward_with_cache(
+                x,
+                head_cache
+            )
+
+            outputs.append(output)
+            updated_cache.append(new_cache)
+
+        out = torch.cat(
+            outputs,
+            dim=-1
+        )
+
+        out = self.dropout(
+            self.proj(out)
+        )
+
+        return out, updated_cache
+
+
+# --------------------------------------------------
+# Feed Forward Network
+# --------------------------------------------------
 
 class FeedForward(nn.Module):
     def __init__(self, n_embed):
         super().__init__()
 
         self.net = nn.Sequential(
-            nn.Linear(n_embed, 4 * n_embed),
+            nn.Linear(
+                n_embed,
+                4 * n_embed
+            ),
             nn.ReLU(),
-            nn.Linear(4 * n_embed, n_embed),
+            nn.Linear(
+                4 * n_embed,
+                n_embed
+            ),
             nn.Dropout(DROPOUT)
         )
 
     def forward(self, x):
         return self.net(x)
 
+
+# --------------------------------------------------
+# Transformer Block
+# --------------------------------------------------
 
 class Block(nn.Module):
     def __init__(self, n_embed, n_head):
@@ -145,11 +237,30 @@ class Block(nn.Module):
         self.ln2 = nn.LayerNorm(n_embed)
 
     def forward(self, x):
-        x = self.ln1(x + self.sa(x))
-        x = self.ln2(x + self.ffwd(x))
+        x = self.ln1(
+            x + self.sa(x)
+        )
+
+        x = self.ln2(
+            x + self.ffwd(x)
+        )
 
         return x
 
+    def forward_with_cache(self, x, cache=None):
+        attention_output, new_cache = (
+            self.sa.forward_with_cache(x, cache)
+        )
+
+        x = self.ln1(x + attention_output)
+        x = self.ln2(x + self.ffwd(x))
+
+        return x, new_cache
+
+
+# --------------------------------------------------
+# GPT Language Model
+# --------------------------------------------------
 
 class GPTLanguageModel(nn.Module):
     def __init__(self, vocab_size):
@@ -187,27 +298,80 @@ class GPTLanguageModel(nn.Module):
             device=index.device
         )
 
-        pos_emb = self.position_embedding_table(positions)
+        pos_emb = self.position_embedding_table(
+            positions
+        )
 
         x = tok_emb + pos_emb
+
         x = self.blocks(x)
+
         x = self.ln_f(x)
 
-        # During generation, only the final position is needed.
-        # Training retains full-sequence logits by default.
         if last_only:
             x = x[:, -1:, :]
 
         return self.lm_head(x)
 
-    @torch.no_grad()
+    def forward_with_cache(
+        self,
+        index,
+        cache=None,
+        position_offset=0
+    ):
+        B, T = index.shape
+
+        positions = (
+            torch.arange(
+                T,
+                device=index.device
+            ) + position_offset
+        ) % BLOCK_SIZE
+
+        tok_emb = self.token_embedding_table(index)
+
+        pos_emb = self.position_embedding_table(
+            positions
+        )
+
+        x = tok_emb + pos_emb
+
+        if cache is None:
+            cache = [None] * len(self.blocks)
+
+        updated_cache = []
+
+        for block, block_cache in zip(
+            self.blocks,
+            cache
+        ):
+            x, new_cache = block.forward_with_cache(
+                x,
+                block_cache
+            )
+
+            updated_cache.append(new_cache)
+
+        x = self.ln_f(x)
+
+        logits = self.lm_head(
+            x[:, -1:, :]
+        )
+
+        return logits, updated_cache
+
+    # --------------------------------------------------
+    # Autoregressive Generation
+    # --------------------------------------------------
+
+    @torch.inference_mode()
     def generate(
         self,
         index,
         max_new_tokens=300,
         temperature=0.8,
         top_k=50,
-        eos_token_id=None,
+        eos_token_id=None
     ):
         if temperature <= 0:
             raise ValueError("Temperature must be positive.")
@@ -215,20 +379,41 @@ class GPTLanguageModel(nn.Module):
         if top_k is not None and top_k < 1:
             raise ValueError("top_k must be positive or None.")
 
-        for _ in range(max_new_tokens):
-            index_cond = index[:, -BLOCK_SIZE:]
+        if max_new_tokens < 1:
+            raise ValueError("max_new_tokens must be positive.")
 
-            # Only calculate vocabulary logits for the final position.
-            logits = self(index_cond, last_only=True)
+        if index.ndim != 2 or index.shape[1] == 0:
+            raise ValueError(
+                "Input must contain at least one token."
+            )
 
-            logits = logits[:, 0, :] / temperature
+        # Preserve the complete prompt and generated output.
+        output_index = index
+
+        # The model uses at most BLOCK_SIZE context tokens.
+        context = index[:, -BLOCK_SIZE:]
+
+        # Prefill the initial context and create the KV cache.
+        logits, cache = self.forward_with_cache(
+            context,
+            cache=None,
+            position_offset=0
+        )
+
+        for step in range(max_new_tokens):
+            logits = logits[:, 0, :]
+            logits = logits / temperature
 
             if top_k is not None:
                 k = min(top_k, logits.size(-1))
 
                 values, _ = torch.topk(logits, k)
+                threshold = values[:, [-1]]
 
-                logits[logits < values[:, [-1]]] = float("-inf")
+                logits = logits.masked_fill(
+                    logits < threshold,
+                    float("-inf")
+                )
 
             probabilities = F.softmax(logits, dim=-1)
 
@@ -237,8 +422,8 @@ class GPTLanguageModel(nn.Module):
                 num_samples=1
             )
 
-            index = torch.cat(
-                (index, next_token),
+            output_index = torch.cat(
+                (output_index, next_token),
                 dim=1
             )
 
@@ -248,11 +433,44 @@ class GPTLanguageModel(nn.Module):
             ):
                 break
 
-        return index
+            if step + 1 >= max_new_tokens:
+                break
+
+            # Advance the rolling context.
+            if context.shape[1] >= BLOCK_SIZE:
+                # The context is full. Roll forward by one token
+                # and rebuild the cache with positions 0..511.
+                context = torch.cat(
+                    (context, next_token),
+                    dim=1
+                )[:, -BLOCK_SIZE:]
+
+                logits, cache = self.forward_with_cache(
+                    context,
+                    cache=None,
+                    position_offset=0
+                )
+
+            else:
+                # The context is not full. Use incremental decoding.
+                position = context.shape[1]
+
+                logits, cache = self.forward_with_cache(
+                    next_token,
+                    cache=cache,
+                    position_offset=position
+                )
+
+                context = torch.cat(
+                    (context, next_token),
+                    dim=1
+                )
+
+        return output_index
 
 
 # --------------------------------------------------
-# Load checkpoint
+# Checkpoint Loading
 # --------------------------------------------------
 
 def load_model(checkpoint_path, device):
@@ -261,7 +479,6 @@ def load_model(checkpoint_path, device):
             f"Checkpoint not found: {checkpoint_path}"
         )
 
-    # Load checkpoint tensors onto CPU.
     checkpoint = torch.load(
         checkpoint_path,
         map_location="cpu",
@@ -271,28 +488,35 @@ def load_model(checkpoint_path, device):
     config = checkpoint["config"]
 
     if config["block_size"] != BLOCK_SIZE:
-        raise ValueError("Block size mismatch.")
+        raise ValueError(
+            "Block size mismatch."
+        )
 
     if config["n_embed"] != N_EMBED:
-        raise ValueError("Embedding size mismatch.")
+        raise ValueError(
+            "Embedding size mismatch."
+        )
 
     if config["n_layer"] != N_LAYER:
-        raise ValueError("Layer count mismatch.")
+        raise ValueError(
+            "Layer count mismatch."
+        )
 
     if config["n_head"] != N_HEAD:
-        raise ValueError("Attention head mismatch.")
+        raise ValueError(
+            "Attention head mismatch."
+        )
 
-    # Keep only lightweight metadata.
     metadata = {
         "iteration": checkpoint.get("iteration", 0),
         "config": config.copy()
     }
 
-    # Remove the original state dictionary from the checkpoint.
-    checkpoint_state_dict = checkpoint.pop("model_state_dict")
+    checkpoint_state_dict = checkpoint.pop(
+        "model_state_dict"
+    )
 
-    # Discard obsolete causal-mask tensors.
-    # The optimized architecture generates these dynamically.
+    # Remove old causal-mask buffers.
     state_dict = {
         name: tensor
         for name, tensor in checkpoint_state_dict.items()
@@ -302,36 +526,31 @@ def load_model(checkpoint_path, device):
     del checkpoint_state_dict
     del checkpoint
 
-    # Construct the model on the meta device.
-    # This avoids allocating initialized parameters before loading.
+    # Construct model without allocating initialized weights.
     with torch.device("meta"):
         model = GPTLanguageModel(
             config["vocab_size"]
         )
 
-    # Assign checkpoint tensors directly to model parameters.
     model.load_state_dict(
         state_dict,
         assign=True,
         strict=True
     )
 
-    # The model now owns references to the assigned tensors.
     del state_dict
 
-    # Move to the selected device.
     model = model.to(device)
 
     model.eval()
 
-    # Release unused Python objects and references.
     gc.collect()
 
     return model, metadata
 
 
 # --------------------------------------------------
-# Chat interface
+# Command-Line Interface
 # --------------------------------------------------
 
 def main():
@@ -366,13 +585,19 @@ def main():
     args = parser.parse_args()
 
     if args.max_new_tokens < 1:
-        parser.error("--max-new-tokens must be positive.")
+        parser.error(
+            "--max-new-tokens must be positive."
+        )
 
     if args.top_k < 1:
-        parser.error("--top-k must be positive.")
+        parser.error(
+            "--top-k must be positive."
+        )
 
     if not TOKENIZER_PATH.exists():
-        raise FileNotFoundError(TOKENIZER_PATH)
+        raise FileNotFoundError(
+            TOKENIZER_PATH
+        )
 
     tokenizer = Tokenizer.from_file(
         str(TOKENIZER_PATH)
@@ -383,6 +608,7 @@ def main():
     print("\nStoryForgeAI")
     print("------------")
     print("Device:", device)
+    print("KV cache tokens:", CACHE_TOKENS)
     print("Loading tokenizer...")
 
     model, checkpoint = load_model(
@@ -411,7 +637,9 @@ def main():
             prompt_ids = tokenizer.encode(prompt).ids
 
             if not prompt_ids:
-                print("Please enter a prompt containing tokens.")
+                print(
+                    "Please enter a prompt containing tokens."
+                )
                 continue
 
             context = torch.tensor(
@@ -425,7 +653,7 @@ def main():
                 max_new_tokens=args.max_new_tokens,
                 temperature=args.temperature,
                 top_k=args.top_k,
-                eos_token_id=tokenizer.token_to_id("[EOS]"),
+                eos_token_id=tokenizer.token_to_id("[EOS]")
             )
 
             generated_text = tokenizer.decode(
