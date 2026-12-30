@@ -1,144 +1,198 @@
 # StoryForgeAI
-# StoryForge
 
-StoryForge is an AI-powered creative writing platform designed to help writers, storytellers, game developers, and worldbuilders create immersive narratives, memorable characters, and dynamic fictional worlds.
+**A GPT-style language model and full-stack AI storytelling platform built with PyTorch, FastAPI, and Next.js.**
 
-Built on a custom GPT-style language model developed from scratch using PyTorch, StoryForge aims to provide a specialized storytelling experience that goes beyond traditional text generation by maintaining character consistency, tracking world lore, and assisting with long-form narrative development.
+StoryForgeAI is an AI-powered creative writing application backed by a custom causal Transformer language model developed from scratch in PyTorch. The project combines language-model engineering with a full-stack writing environment designed to help users develop stories, organize chapters, and generate narrative content.
 
-## Vision
+The project covers the model-development lifecycle: tokenizer construction, dataset preparation, model training, inference, API integration, and application development.
 
-The goal of StoryForge is to become an intelligent creative companion capable of helping users:
+## Overview
 
-* Generate original stories and novels
-* Create detailed character profiles
-* Build fictional worlds and lore databases
-* Design dialogue and character interactions
-* Develop story arcs and plot structures
-* Maintain continuity across long narratives
-* Assist game developers with quest and lore generation
-* Support collaborative storytelling projects
+StoryForgeAI brings together two components:
 
-## Planned Features
+- **Custom language model:** A GPT-style causal Transformer trained on OpenWebText using a custom Byte Pair Encoding (BPE) tokenizer.
+- **Writing application:** A web-based studio that connects the model to a structured storytelling workflow through a FastAPI backend and Next.js frontend.
 
-### Character Management
+## Key Features
 
-* Persistent character profiles
-* Personality tracking
-* Relationship mapping
-* Character growth and progression
-* Dialogue style consistency
+### Custom Transformer
 
-### Worldbuilding System
+- GPT-style causal Transformer implemented in PyTorch.
+- 8 Transformer blocks.
+- 512-dimensional token embeddings.
+- 512-token context window.
+- Multi-head self-attention and positional embeddings.
+- Custom 32,000-token BPE vocabulary.
+- Training and validation data split.
+- AdamW optimization and dropout regularization.
+- Memory-mapped dataset processing.
+- Apple Silicon Metal Performance Shaders (MPS) training optimization.
+- Model checkpointing and inference support.
 
-* Kingdom, city, and faction creation
-* Historical timelines
-* Magic systems and power structures
-* Cultural and political lore
-* Interactive world encyclopedia
+### Training Results
 
-### Story Generation
+| Metric | Result |
+|---|---:|
+| Training corpus | 100,000 OpenWebText documents |
+| Training / validation split | 90% / 10% |
+| BPE vocabulary | 32,000 tokens |
+| Transformer blocks | 8 |
+| Embedding dimension | 512 |
+| Context window | 512 tokens |
+| Training iterations | 70,000+ |
+| Validation loss | 4.14 |
 
-* Chapter generation
-* Scene generation
-* Plot suggestions
-* Conflict generation
-* Story continuation assistance
+### Writing Studio
 
-### AI Writing Assistant
+- Story and project management.
+- Structured prompt construction.
+- Writer-reviewed prompt workflow.
+- AI-assisted story generation.
+- Chapter editing and management.
+- Persistent project and chapter storage.
+- Autosave support.
+- API-backed application architecture.
 
-* Writer's block support
-* Grammar and style suggestions
-* Tone adjustments
-* Narrative pacing analysis
-* Dialogue improvement
+## System Architecture
 
-### Memory and Continuity
-
-* Long-term story memory
-* Character consistency tracking
-* Lore validation
-* Timeline management
-* Continuity error detection
+```text
+                 WRITING APPLICATION
+                         |
+                         v
+                Next.js Frontend
+                         |
+                         v
+                 FastAPI Backend
+                         |
+             +-----------+-----------+
+             |                       |
+             v                       v
+       Project Storage        Model Inference
+             |                       |
+             v                       v
+       SQLite Database       Custom Transformer
+                                     |
+                                     v
+                              Generated Text
+                                     |
+                                     v
+                             Writing Studio
+```
 
 ## Technology Stack
 
-### Artificial Intelligence
+| Layer | Technologies |
+|---|---|
+| Machine Learning | PyTorch, custom Transformer, BPE |
+| Model Training | AdamW, dropout, MPS |
+| Backend | Python, FastAPI, Uvicorn |
+| Frontend | Next.js, React |
+| Database | SQLite |
+| Development | Git, GitHub, Python virtual environments |
 
-* Python
-* PyTorch
-* Custom GPT-Style Transformer Architecture
-* Byte Pair Encoding (BPE) Tokenization
+## Performance Benchmark
 
-### Backend (Planned)
+The deployed application was evaluated using a five-request HTTP benchmark.
 
-* FastAPI
-* PostgreSQL
-* Redis
+| Metric | Result |
+|---|---:|
+| Successful requests | 5 / 5 |
+| HTTP success rate | 100% |
+| Average latency | 3.024 seconds |
+| Minimum latency | 2.864 seconds |
+| Maximum latency | 3.266 seconds |
+| Approximate throughput | 7.94 tokens/second |
 
-### Frontend (Planned)
+These results represent the measured five-run benchmark, not a large-scale load or concurrency test.
 
-* React
-* Next.js
-* Tailwind CSS
+## Running Locally
 
-### Infrastructure (Planned)
+### Prerequisites
 
-* Docker
-* Cloud GPU Training
-* REST API Services
+- Python 3
+- Node.js and npm
+- Git
 
-## Application Layout
+### 1. Clone the repository
 
-* `backend/storyforge_api/` — local FastAPI service, SQLite project storage, and model generation endpoint
-* `frontend/` — Next.js writing studio for projects, prompt review, story generation, and chapters
-* `scripts/` — dataset preparation and encoding utilities
-* `training.py` — transformer training and checkpoint management
-* `chatbot.py` — command-line inference interface
+```bash
+git clone https://github.com/Vikas-Krishna1/StoryForgeAI.git
+cd StoryForgeAI
+```
 
-Run the local API from the repository root with:
+### 2. Create a project-specific Python environment
 
-```sh
+**macOS / Linux**
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+```
+
+**Windows**
+
+```powershell
+python -m venv .venv
+.venv\Scripts\activate
+```
+
+Install the Python dependencies required by the backend and model from the project's dependency definitions.
+
+### 3. Start the backend
+
+From the repository root:
+
+```bash
 uvicorn --app-dir backend storyforge_api.main:app --reload
 ```
 
-The writing flow is idea → prompt draft → writer review and approval → story
-generation → edit and save as a chapter. The API loads the configured StoryForge
-checkpoint at startup and stores local projects and chapters in `storyforge.db`.
-In another terminal, run
-`cd frontend && npm install && npm run dev` to start the writing studio at
-`http://127.0.0.1:3000`. The interactive API reference is available at
-`http://127.0.0.1:8000/docs`.
+The API documentation is available at:
 
-## Current Development
+```text
+http://127.0.0.1:8000/docs
+```
 
-StoryForge is currently in active development.
+### 4. Start the frontend
 
-The foundation language model includes:
+Open a second terminal:
 
-* Transformer-based architecture
-* Multi-head self-attention
-* Positional embeddings
-* Custom-trained tokenizer
-* Large-scale corpus training
-* Interactive text generation
+```bash
+cd frontend
+npm install
+npm run dev
+```
 
-Future versions will expand beyond basic language modeling to include specialized storytelling systems, memory mechanisms, and narrative intelligence.
+The writing studio is available at:
 
-## Project Goals
+```text
+http://127.0.0.1:3000
+```
 
-StoryForge is being developed as both a learning project and a production-ready AI storytelling platform that demonstrates:
+**Model checkpoint:** The API expects the configured StoryForge model checkpoint to be available at its configured location. Model weights and training artifacts may need to be obtained or generated separately.
 
-* Machine Learning Engineering
-* Natural Language Processing
-* Large Language Model Development
-* Full-Stack Software Engineering
-* Creative AI Systems
-* Scalable Application Architecture
+## Engineering Focus
+
+This project demonstrates practical experience with:
+
+- Transformer architecture and causal language modeling.
+- Tokenization and dataset preparation.
+- Deep learning training and inference.
+- GPU-accelerated model development on Apple Silicon.
+- REST API development and backend integration.
+- Full-stack application architecture.
+- Persistent application data and user workflows.
+- Performance measurement and testing.
+
+## Current Scope
+
+StoryForgeAI is a personal engineering project and is not presented as a general-purpose or production-scale language model. Its benchmark results reflect the tested deployment configuration and workload.
 
 ## Author
 
-Vikas Krishna
+**Vikas Krishna**
 
-Computer Science Student | AI Developer | Software Engineer
+Information Systems student at Stony Brook University.
 
-Building intelligent tools that empower creativity through artificial intelligence.
+GitHub: [Vikas-Krishna1](https://github.com/Vikas-Krishna1)
+
+Repository: [StoryForgeAI](https://github.com/Vikas-Krishna1/StoryForgeAI)
